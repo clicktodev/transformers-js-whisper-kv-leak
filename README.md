@@ -1,7 +1,6 @@
 # Transformers.js: Whisper word timestamps leak GPU memory on WebGPU
 
-A one-page reproduction for a Transformers.js issue.
-<!-- TODO: link the issue once it's posted. -->
+A one-page reproduction of [huggingface/transformers.js#1739](https://github.com/huggingface/transformers.js/issues/1739), still present in 4.3.2, with a narrow workaround. A broader fix is proposed in [huggingface/transformers.js#1755](https://github.com/huggingface/transformers.js/pull/1755).
 
 With `return_timestamps: 'word'` on WebGPU, every call to the Whisper pipeline leaves its decoder's key-value cache in GPU memory, so memory grows with the audio transcribed until the GPU runs out. Without word timestamps, or with the workaround below, memory stays flat.
 
