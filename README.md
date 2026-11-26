@@ -1,0 +1,66 @@
+# Transformers.js: Whisper word timestamps leak GPU memory on WebGPU
+
+A one-page reproduction for a Transformers.js issue.
+<!-- TODO: link the issue once it's posted. -->
+
+With `return_timestamps: 'word'` on WebGPU, every call to the Whisper pipeline leaves its decoder's key-value cache in GPU memory, so memory grows with the audio transcribed until the GPU runs out. Without word timestamps, or with the workaround below, memory stays flat.
+
+## Run it
+
+The page is plain HTML that loads Transformers.js 4.3.2 from jsDelivr. Serve the folder from localhost (a `file://` page has no Cache API), for example:
+
+```sh
+npx serve .
+# or
+python -m http.server 8000
+```
+
+Then, in Chrome with WebGPU:
+
+1. Open the page and pick an audio file. A few minutes of speech is enough, or pick a short clip and repeat it.
+2. Open Chrome's Task Manager (Shift+Esc), right-click the table to add the **GPU memory** column, and watch the **GPU Process** row.
+3. Click **Run**. The page transcribes the audio in 30-second windows and logs each one.
+4. Run again in a new tab with **Apply the workaround** ticked, or with **Word timestamps** unticked.
+
+The first run downloads Whisper base fp16 (about 149 MB, pinned to commit `608c49e`) from Hugging Face, and the ONNX Runtime files from jsDelivr.
+
+## What it shows
+
+Tested with Transformers.js 4.3.2 (onnxruntime-web 1.31.0-dev.20260914-8d85527a0), Chrome 158 on Windows 10, NVIDIA GeForce GTX 1650 (4 GB). The input was a 56-second speech clip repeated 9 times (506 s, 17 windows). The figures are the dedicated GPU memory of Chrome's GPU process, from Windows' per-process GPU counters, after the first and the last window:
+
+| Run | After window 1 | After window 17 | Time |
+| --- | ---: | ---: | ---: |
+| Word timestamps | 714 MB | 2293 MB | 96.9 s |
+| Word timestamps, workaround applied | 622 MB | 577 MB | 96.8 s |
+| No word timestamps | 602 MB | 558 MB | 51.8 s |
+
+With word timestamps, memory grows by about 100 MB with every 30-second window. The workaround keeps it flat and costs no time.
+
+## Cause
+
+1. For word timestamps, `WhisperForConditionalGeneration.generate` sets `generation_config.return_dict_in_generate = true` itself (`src/models/whisper/modeling_whisper.js`), because it needs the cross-attentions.
+2. `PreTrainedModel.generate` (`src/models/modeling_utils.js`) disposes the key-value cache only when nobody needs it:
+   ```js
+   const keepCacheAlive = 'past_key_values' in kwargs || generation_config.return_dict_in_generate;
+   if (!keepCacheAlive) {
+       await past_key_values.dispose();
+   }
+   ```
+   So the cache is kept and returned as `outputs.past_key_values`.
+3. `_generate_with_seek` reads `outputs.sequences` and the attentions from each call, but never `past_key_values`, and drops it without disposing it. Nothing in the pipeline reads it either. On WebGPU those tensors are GPU buffers, so each call leaves its cache allocated.
+
+## Workaround
+
+Dispose the returned cache after each `generate` call, by wrapping `generate` on Whisper's parent class, where the seek loop's `super.generate` finds it:
+
+```js
+const parent = Object.getPrototypeOf(Object.getPrototypeOf(asr.model)) // WhisperPreTrainedModel.prototype
+const generate = parent.generate
+parent.generate = async function (options) {
+  const output = await generate.call(this, options)
+  if (output?.sequences && output.past_key_values) await output.past_key_values.dispose()
+  return output
+}
+```
+
+The returned cache holds only the decoder's `present*` tensors; the attentions used for word timing are separate. In a separate test on 8.6 minutes of LibriSpeech, the workaround gave the same 1469 words with identical timestamps.

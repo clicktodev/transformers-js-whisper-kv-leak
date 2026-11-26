@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Transformers.js Whisper word-timestamp GPU memory leak</title>
+    <style>
+      body { font: 15px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
+      fieldset { border: 1px solid #ccc; padding: 0.75rem 1rem; }
+      label { display: block; margin: 0.25rem 0; }
+      pre { background: #f4f4f4; padding: 0.75rem; min-height: 8rem; white-space: pre-wrap; }
+    </style>
+  </head>
+  <body>
+    <h1>Whisper word-timestamp GPU memory leak</h1>
+    <p>
+      Transcribes an audio file in 30-second windows with Whisper base (fp16, WebGPU), as in the
+      issue. Watch the <strong>GPU Process</strong> row of Chrome's Task Manager (Shift+Esc, then
+      add the <em>GPU memory</em> column) while it runs.
+    </p>
+
+    <fieldset>
+      <label>Audio file <input id="file" type="file" accept="audio/*" /></label>
+      <label>Repeat it <input id="repeat" type="number" min="1" value="1" style="width: 4rem" /> times</label>
+      <label><input id="words" type="checkbox" checked /> Word timestamps (<code>return_timestamps: 'word'</code>)</label>
+      <label><input id="fix" type="checkbox" /> Apply the workaround (dispose the returned <code>past_key_values</code>)</label>
+      <button id="run">Run</button>
+    </fieldset>
+
+    <pre id="log"></pre>
+
+    <script type="module">
+      import { pipeline } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2'
+
+      const MODEL = 'onnx-community/whisper-base_timestamped'
+      const REVISION = '608c49e61301901684bc36cac8f74b95ff6b5a8e'
+      const SAMPLE_RATE = 16000
+      const WINDOW = 30 * SAMPLE_RATE
+
+      const $ = (id) => document.getElementById(id)
+      const log = (line) => {
+        $('log').textContent += line + '\n'
+        console.log(line)
+      }
+
+      /** Decodes a file to 16 kHz mono and repeats it `times` times. */
+      async function loadAudio(file, times) {
+        const context = new AudioContext()
+        const decoded = await context.decodeAudioData(await file.arrayBuffer())
+        await context.close()
+        const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * SAMPLE_RATE), SAMPLE_RATE)
+        const source = offline.createBufferSource()
+        source.buffer = decoded
+        source.connect(offline.destination)
+        source.start()
+        const once = (await offline.startRendering()).getChannelData(0)
+        const audio = new Float32Array(once.length * times)
+        for (let i = 0; i < times; i++) audio.set(once, i * once.length)
+        return audio
+      }
+
+      /** The workaround: dispose the key-value cache each generate() call returns. */
+      function applyWorkaround(model) {
+        // WhisperPreTrainedModel.prototype, where the seek loop's super.generate() finds it.
+        const parent = Object.getPrototypeOf(Object.getPrototypeOf(model))
+        const generate = parent.generate
+        parent.generate = async function (options) {
+          const output = await generate.call(this, options)
+          if (output?.sequences && output.past_key_values) await output.past_key_values.dispose()
+          return output
+        }
+      }
+
+      $('run').onclick = async () => {
+        const file = $('file').files[0]
+        if (!file) return log('Pick an audio file first.')
+        $('run').disabled = true
+        try {
+          const audio = await loadAudio(file, Number($('repeat').value) || 1)
+          const words = $('words').checked
+          const fix = $('fix').checked
+          log(`Audio: ${(audio.length / SAMPLE_RATE).toFixed(1)} s, word timestamps: ${words}, workaround: ${fix}`)
+
+          log('Loading the model...')
+          const asr = await pipeline('automatic-speech-recognition', MODEL, {
+            revision: REVISION,
+            device: 'webgpu',
+            dtype: 'fp16',
+          })
+          if (fix) applyWorkaround(asr.model)
+
+          const started = performance.now()
+          let n = 0
+          for (let start = 0; start < audio.length; start += WINDOW) {
+            const window = audio.subarray(start, start + WINDOW)
+            await asr(window, { language: 'en', ...(words ? { return_timestamps: 'word' } : {}) })
+            n += 1
+            log(`window ${n} done (${((start + window.length) / SAMPLE_RATE).toFixed(0)} s of audio, ${((performance.now() - started) / 1000).toFixed(1)} s)`)
+          }
+          log('Done.')
+        } catch (e) {
+          log(`Error: ${e.message}`)
+          throw e
+        } finally {
+          $('run').disabled = false
+        }
+      }
+    </script>
+  </body>
+</html>
