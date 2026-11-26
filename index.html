@@ -20,6 +20,11 @@
 
     <fieldset>
       <label>Audio file <input id="file" type="file" accept="audio/*" /></label>
+      <p style="margin: 0.25rem 0">
+        <button id="example" type="button">Use the example clip</button>
+        28 seconds of LibriSpeech, repeated 18 times (8.5 minutes)
+        (<a href="example.flac" download>download it</a>)
+      </p>
       <label>Repeat it <input id="repeat" type="number" min="1" value="1" style="width: 4rem" /> times</label>
       <label><input id="words" type="checkbox" checked /> Word timestamps (<code>return_timestamps: 'word'</code>)</label>
       <label><input id="fix" type="checkbox" /> Apply the workaround (dispose the returned <code>past_key_values</code>)</label>
@@ -68,6 +73,17 @@
           if (output?.sequences && output.past_key_values) await output.past_key_values.dispose()
           return output
         }
+      }
+
+      // Puts example.flac into the file picker and sets the repeat count.
+      $('example').onclick = async () => {
+        const response = await fetch('example.flac')
+        if (!response.ok) return log(`Couldn't load example.flac (${response.status}).`)
+        const files = new DataTransfer()
+        files.items.add(new File([await response.blob()], 'example.flac', { type: 'audio/flac' }))
+        $('file').files = files.files
+        $('repeat').value = 18
+        log('Example clip loaded: click Run.')
       }
 
       $('run').onclick = async () => {

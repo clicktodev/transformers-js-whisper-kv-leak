@@ -17,7 +17,7 @@ python -m http.server 8000
 
 Then, in Chrome with WebGPU:
 
-1. Open the page and pick an audio file. A few minutes of speech is enough, or pick a short clip and repeat it.
+1. Open the page and click **Use the example clip**, which loads [example.flac](example.flac) and repeats it 18 times (8.5 minutes). Or pick your own audio file: a few minutes of speech is enough, or a short clip repeated.
 2. Open Chrome's Task Manager (Shift+Esc), right-click the table to add the **GPU memory** column, and watch the **GPU Process** row.
 3. Click **Run**. The page transcribes the audio in 30-second windows and logs each one.
 4. Run again in a new tab with **Apply the workaround** ticked, or with **Word timestamps** unticked.
@@ -26,15 +26,18 @@ The first run downloads Whisper base fp16 (about 149 MB, pinned to commit `608c4
 
 ## What it shows
 
-Tested with Transformers.js 4.3.2 (onnxruntime-web 1.31.0-dev.20260914-8d85527a0), Chrome 158 on Windows 10, NVIDIA GeForce GTX 1650 (4 GB). The input was a 56-second speech clip repeated 9 times (506 s, 17 windows). The figures are the dedicated GPU memory of Chrome's GPU process, from Windows' per-process GPU counters, after the first and the last window:
+Tested with Transformers.js 4.3.2 (onnxruntime-web 1.31.0-dev.20260914-8d85527a0), Chrome 158 on Windows 10, NVIDIA GeForce GTX 1650 (4 GB), with the example clip (512 s, 18 windows). The figures are the dedicated GPU memory of Chrome's GPU process, from Windows' per-process GPU counters, after the first and the last window:
 
-| Run | After window 1 | After window 17 | Time |
+| Run | After window 1 | After window 18 | Time |
 | --- | ---: | ---: | ---: |
-| Word timestamps | 714 MB | 2293 MB | 96.9 s |
-| Word timestamps, workaround applied | 622 MB | 577 MB | 96.8 s |
-| No word timestamps | 602 MB | 558 MB | 51.8 s |
+| Word timestamps | 733 MB | 2454 MB | 108.7 s |
+| Word timestamps, workaround applied | 624 MB | 580 MB | 108.2 s |
 
-With word timestamps, memory grows by about 100 MB with every 30-second window. The workaround keeps it flat and costs no time.
+With word timestamps, memory grows by about 100 MB with every 30-second window. The workaround keeps it flat and costs no time. Without word timestamps memory also stays flat (558 MB after 17 windows, in an earlier test with a different 56-second clip repeated 9 times).
+
+## Example clip
+
+[example.flac](example.flac) is utterance `5639-40744-0031` of LibriSpeech test-clean (Panayotov, Chen, Povey and Khudanpur, "Librispeech: an ASR corpus based on public domain audio books", ICASSP 2015), unchanged, from [`openslr/librispeech_asr`](https://huggingface.co/datasets/openslr/librispeech_asr) at revision `71cacbf`. LibriSpeech is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); the rest of this repository is under the MIT license.
 
 ## Cause
 
@@ -64,3 +67,23 @@ parent.generate = async function (options) {
 ```
 
 The returned cache holds only the decoder's `present*` tensors; the attentions used for word timing are separate. In a separate test on 8.6 minutes of LibriSpeech, the workaround gave the same 1469 words with identical timestamps.
+
+The workaround is for Whisper only. Other models return the cache only when the caller asks for it (`return_dict_in_generate` or a supplied `past_key_values`), often to reuse it in the next call, so disposing it there would break them.
+
+## Suggested fix
+
+Whisper is the only model in 4.3.2 that sets `return_dict_in_generate` itself and never disposes the cache. Chatterbox sets it too, and already handles it: its `generate` (`src/models/chatterbox/modeling_chatterbox.js`) keeps a reference to any cache the caller supplied and, in a `finally` block, disposes the returned cache unless it's that one.
+
+The same pattern fits `_generate_with_seek`:
+
+```js
+// Before the loop: a caller-supplied cache stays caller-owned.
+const supplied_past_key_values = kwargs.past_key_values;
+
+// In the loop, once this segment's tokens and timestamps are extracted:
+if (outputs.past_key_values !== supplied_past_key_values) {
+    await outputs.past_key_values?.dispose();
+}
+```
+
+Whisper's non-seek path, which returns `outputs` to the caller, probably needs the same check when `return_dict_in_generate` was set for word timestamps rather than requested by the caller.
